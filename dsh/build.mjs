@@ -19,7 +19,7 @@
 // The generated tree lives in dsh/skills/ and is gitignored: it is a build
 // artifact. Re-run this script after `git pull upstream`.
 
-import { readFileSync, writeFileSync, mkdirSync, symlinkSync, existsSync, rmSync, lstatSync, readdirSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, symlinkSync, existsSync, rmSync, lstatSync, readdirSync, readlinkSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -92,17 +92,49 @@ const link = (target, path, made) => {
   made.push(`${path.slice(outDir.length + 1)} -> ${target}`)
 }
 
+
+/** Discover the skills to expose: plugin.json's list, plus any directory that
+ *  has a top-level SKILL.md (so an upstream addition is never silently skipped). */
+function discoverSkills() {
+  const fromManifest = (() => {
+    try {
+      const manifest = JSON.parse(readFileSync(join(repoRoot, '.claude-plugin', 'plugin.json'), 'utf8'))
+      return (manifest.skills ?? []).map((s) => s.replace(/^\.\//, '').replace(/\/+$/, ''))
+    } catch {
+      return []
+    }
+  })()
+  const scanned = readdirSync(repoRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && isFile(join(repoRoot, entry.name, 'SKILL.md')))
+    .map((entry) => entry.name)
+  const names = [...new Set([...fromManifest, ...scanned])]
+  return names.filter((name) => isFile(join(repoRoot, name, 'SKILL.md')))
+}
+
+/** Fallback description for a skill this adapter has no hand-written text for. */
+function sourceDescription(frontmatter) {
+  const line = /^description:\s*(.+)$/m.exec(frontmatter)?.[1] ?? ''
+  let text = line.trim()
+  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
+    text = text.slice(1, -1)
+  }
+  text = text.replace(/\\"/g, '"').replace(/\s+/g, ' ').trim()
+  return text.length > 480 ? `${text.slice(0, 477).trimEnd()}...` : text
+}
+
 const written = []
 let linkErrors = 0
 if (existsSync(outDir)) rmSync(outDir, { recursive: true, force: true })
 mkdirSync(outDir, { recursive: true })
 
-for (const [name, description] of Object.entries(DESCRIPTIONS)) {
+for (const name of discoverSkills()) {
   const sourceDir = join(repoRoot, name)
   const sourceSkill = join(sourceDir, 'SKILL.md')
-  if (!isFile(sourceSkill)) throw new Error(`missing source skill: ${sourceSkill}`)
 
   const { frontmatter, body } = splitSkill(readFileSync(sourceSkill, 'utf8'))
+  const description = DESCRIPTIONS[name] ?? sourceDescription(frontmatter)
+  if (!DESCRIPTIONS[name]) console.log(`${name}: no hand-written description, using the source description`)
+
   const version = /version:\s*"([^"]+)"/.exec(frontmatter)?.[1] ?? 'unknown'
 
   const skillDir = join(outDir, name)
@@ -145,6 +177,28 @@ for (const [name, description] of Object.entries(DESCRIPTIONS)) {
   }
 
   console.log(`${name}: SKILL.md + ${made.length} resource links`)
+}
+
+for (const name of readdirSync(outDir)) {
+  const dir = join(outDir, name)
+  for (const entry of readdirSync(dir)) {
+    const path = join(dir, entry)
+    if (lstatSync(path).isSymbolicLink() && !existsSync(path)) {
+      console.error(`dead resource link: ${name}/${entry} -> ${readlinkSync(path)}`)
+      linkErrors += 1
+    }
+  }
+  for (const sub of ['shared', 'references']) {
+    if (!existsSync(join(dir, sub))) {
+      console.error(`missing resource directory: ${name}/${sub}`)
+      linkErrors += 1
+    }
+  }
+}
+
+if (linkErrors > 0) {
+  console.error(`\n${linkErrors} broken resource link(s); the wrapper tree is not usable as built`)
+  process.exitCode = 1
 }
 
 console.log(`\nGenerated ${written.length} DSH skills in ${outDir} (upstream ${commit})`)
